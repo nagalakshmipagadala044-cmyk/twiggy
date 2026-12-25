@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     env: str = "development"
     database_url: str | None = Field(default=None, repr=False)
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    eval_token_enabled: bool = True
 
     @field_validator("cors_origins", mode="before")
     @classmethod

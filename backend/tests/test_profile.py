@@ -129,7 +129,7 @@ def test_get_and_update_profile(
         json={
             "diet": "eggetarian",
             "allergens": ["peanut", "dairy"],
-            "city": "Bengaluru",
+            "city": "bengaluru",
             "budget": 450,
         },
     )
@@ -197,6 +197,20 @@ def test_unknown_allergen_returns_422(
     assert bad_budget.status_code == 422
     _assert_error_envelope(bad_budget.json())
 
+    # Whole float budget, trimmed/capitalized diet, and canonical city alias succeed
+    ok_resp = client.put(
+        "/api/me/profile",
+        headers=headers,
+        json={"diet": "Veg", "allergens": [], "city": "Bangalore", "budget": 500.0},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json() == {
+        "diet": "veg",
+        "allergens": [],
+        "city": "Bengaluru",
+        "budget": 500,
+    }
+
 
 def test_put_replaces_allergen_list(
     client: TestClient,
@@ -210,13 +224,14 @@ def test_put_replaces_allergen_list(
         headers=headers,
         json={
             "diet": "jain",
-            "allergens": ["peanut", "dairy", "peanut"],
-            "city": "Pune",
+            "allergens": ["peanut", "peanuts", "nuts", "dairy", "milk"],
+            "city": "pune",
             "budget": 500,
         },
     )
     assert first.status_code == 200
-    assert first.json()["allergens"] == ["dairy", "peanut"]
+    assert first.json()["allergens"] == ["dairy", "peanut", "tree_nut"]
+    assert first.json()["city"] == "Pune"
 
     second = client.put(
         "/api/me/profile",
@@ -265,13 +280,14 @@ def test_addresses_single_default_and_isolation(
     user_a_id, headers_a = _register_user(client, cleanup_users)
     user_b_id, headers_b = _register_user(client, cleanup_users)
 
-    # First default address for user A
+    # First default address for user A (tests alias/casing/whitespace normalization)
     a1 = client.post(
         "/api/me/addresses",
         headers=headers_a,
-        json={"city": "Bengaluru", "lat": 12.9716, "lng": 77.5946, "is_default": True},
+        json={"city": "Bangalore", "lat": 12.9716, "lng": 77.5946, "is_default": True},
     )
     assert a1.status_code == 201
+    assert a1.json()["city"] == "Bengaluru"
     a1_id = a1.json()["id"]
 
     # Second default address for user A, with spoofed user_id belonging to user B
@@ -280,13 +296,14 @@ def test_addresses_single_default_and_isolation(
         headers=headers_a,
         json={
             "user_id": str(user_b_id),
-            "city": "Hyderabad",
-            "lat": 17.3850,
-            "lng": 78.4867,
+            "city": " PUNE ",
+            "lat": 18.5204,
+            "lng": 73.8567,
             "is_default": True,
         },
     )
     assert a2.status_code == 201
+    assert a2.json()["city"] == "Pune"
     a2_id = a2.json()["id"]
 
     # User A has both addresses, with only A2 marked default
