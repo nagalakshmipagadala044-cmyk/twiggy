@@ -6,3 +6,5 @@ pytest
 fastapi==0.139.0
 uvicorn==0.41.0
 pydantic-settings==2.15.0
+argon2-cffi==25.1.0
+email-validator==2.3.0

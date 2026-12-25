@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -63,8 +64,8 @@ class Address(Base):
     id: Mapped[UUID] = Column(UUID(as_uuid=True), primary_key=True)
     user_id: Mapped[UUID] = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     city: Mapped[str] = Column(String(64), nullable=False)
-    lat: Mapped[float] = Column(float, nullable=False)
-    lng: Mapped[float] = Column(float, nullable=False)
+    lat: Mapped[float] = Column(Float, nullable=False)
+    lng: Mapped[float] = Column(Float, nullable=False)
     is_default: Mapped[bool] = Column(BOOLEAN, nullable=False, server_default="false")
 
     user: Mapped["User"] = relationship("User", back_populates="addresses")

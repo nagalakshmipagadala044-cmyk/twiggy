@@ -4,13 +4,16 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Response, status
+from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.auth.router import router as auth_router
 from app.config import get_settings
 from app.db.session import dispose_engine, get_engine
+from app.errors import error_response, register_exception_handlers
 
 
 @asynccontextmanager
@@ -26,6 +29,7 @@ def create_app() -> FastAPI:
     """Build and configure the FastAPI application."""
     settings = get_settings()
     app = FastAPI(title="Twiggy Genie API", lifespan=lifespan)
+    register_exception_handlers(app)
 
     if settings.cors_origins:
         app.add_middleware(
@@ -36,18 +40,23 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
 
+    app.include_router(auth_router)
+
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/readyz")
-    def readyz(response: Response) -> dict[str, str]:
+    @app.get("/readyz", response_model=None)
+    def readyz() -> dict[str, str] | JSONResponse:
         try:
             with get_engine().connect() as conn:
                 conn.execute(text("SELECT 1"))
         except (SQLAlchemyError, RuntimeError, OSError):
-            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-            return {"status": "unavailable"}
+            return error_response(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="service_unavailable",
+                message="Database is unreachable",
+            )
         return {"status": "ok"}
 
     return app
