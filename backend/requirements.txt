@@ -2,3 +2,4 @@ alembic
 sqlalchemy
 python-dotenv
 psycopg2-binary
+pytest
