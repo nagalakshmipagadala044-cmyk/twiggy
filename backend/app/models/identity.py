@@ -44,7 +44,7 @@ class UserProfile(Base):
     user: Mapped["User"] = relationship("User", back_populates="profile")
 
     __table_args__ = (
-        CheckConstraint("diet IN ('veg', 'egg', 'nonveg', 'jain')", name="ck_user_profiles_diet"),
+        CheckConstraint("diet IN ('veg', 'jain', 'eggetarian', 'nonveg')", name="ck_user_profiles_diet"),
         CheckConstraint("budget_paise IS NULL OR budget_paise > 0", name="ck_user_profiles_budget_positive"),
     )
 

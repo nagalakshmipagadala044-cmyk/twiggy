@@ -14,6 +14,7 @@ from app.auth.router import router as auth_router
 from app.config import get_settings
 from app.db.session import dispose_engine, get_engine
 from app.errors import error_response, register_exception_handlers
+from app.profile.router import router as profile_router
 
 
 @asynccontextmanager
@@ -41,6 +42,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(auth_router)
+    app.include_router(profile_router)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
