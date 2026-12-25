@@ -3,3 +3,6 @@ sqlalchemy
 python-dotenv
 psycopg2-binary
 pytest
+fastapi==0.139.0
+uvicorn==0.41.0
+pydantic-settings==2.15.0
