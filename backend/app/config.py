@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     database_url: str | None = Field(default=None, repr=False)
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
     eval_token_enabled: bool = True
+    sim_step_seconds: float = Field(default=30.0, gt=0)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

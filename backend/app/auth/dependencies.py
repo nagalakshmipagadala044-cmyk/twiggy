@@ -1,6 +1,7 @@
 """FastAPI dependencies for bearer-token authentication."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import Depends, Header, status
@@ -31,11 +32,17 @@ def _extract_bearer_token(authorization: str | None) -> str:
     return parts[1]
 
 
-def get_current_user(
+@dataclass(frozen=True)
+class AuthContext:
+    user: User
+    client_kind: str
+
+
+def get_auth_context(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
-) -> User:
-    """Resolve and return the authenticated user from Authorization: Bearer."""
+) -> AuthContext:
+    """Resolve authenticated user and token client_kind from Authorization: Bearer."""
     raw_token = _extract_bearer_token(authorization)
     token_digest = hash_token(raw_token)
 
@@ -54,4 +61,9 @@ def get_current_user(
     if expires_at <= datetime.now(timezone.utc):
         raise _unauthorized("token_expired", "Invalid or expired token")
 
-    return user
+    return AuthContext(user=user, client_kind=token_row.client_kind)
+
+
+def get_current_user(auth: AuthContext = Depends(get_auth_context)) -> User:
+    """Return the authenticated user resolved from Authorization: Bearer."""
+    return auth.user
