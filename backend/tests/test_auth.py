@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.session import get_db
@@ -37,35 +37,6 @@ def _assert_error_envelope(response_json: dict) -> dict:
 
 
 @pytest.fixture(scope="module")
-def db_session_factory() -> Iterator[sessionmaker[Session]]:
-    if not TEST_DATABASE_URL:
-        pytest.skip("TEST_DATABASE_URL is not set")
-    engine = create_engine(TEST_DATABASE_URL, pool_pre_ping=True)
-    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    try:
-        yield factory
-    finally:
-        engine.dispose()
-
-
-@pytest.fixture
-def client(db_session_factory: sessionmaker[Session]) -> Iterator[TestClient]:
-    def override_get_db() -> Iterator[Session]:
-        db = db_session_factory()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    app.dependency_overrides[get_db] = override_get_db
-    try:
-        with TestClient(app) as test_client:
-            yield test_client
-    finally:
-        app.dependency_overrides.pop(get_db, None)
-
-
-@pytest.fixture
 def cleanup_users(
     db_session_factory: sessionmaker[Session],
 ) -> Iterator[list[uuid.UUID]]:

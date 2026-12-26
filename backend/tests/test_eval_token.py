@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
@@ -37,43 +37,21 @@ def _assert_error_envelope(response_json: dict) -> dict:
     return err
 
 
-@pytest.fixture(scope="module")
-def db_session_factory() -> Iterator[sessionmaker[Session]]:
-    if not TEST_DATABASE_URL:
-        pytest.skip("TEST_DATABASE_URL is not set")
-    engine = create_engine(TEST_DATABASE_URL, pool_pre_ping=True)
-    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    try:
-        yield factory
-    finally:
-        engine.dispose()
-
-
-@pytest.fixture
-def client(db_session_factory: sessionmaker[Session]) -> Iterator[TestClient]:
-    def override_get_db() -> Iterator[Session]:
-        db = db_session_factory()
-        try:
-            yield db
-        finally:
-            db.close()
-
+@pytest.fixture(autouse=True)
+def _eval_settings_and_limiter() -> Iterator[None]:
     eval_rate_limiter.reset()
-    app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_settings] = lambda: Settings(
         _env_file=None,
         eval_token_enabled=True,
     )
     try:
-        with TestClient(app) as test_client:
-            yield test_client
+        yield
     finally:
-        app.dependency_overrides.pop(get_db, None)
         app.dependency_overrides.pop(get_settings, None)
         eval_rate_limiter.reset()
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def cleanup_users(
     db_session_factory: sessionmaker[Session],
 ) -> Iterator[list[uuid.UUID]]:

@@ -8,8 +8,8 @@ import os
 from collections.abc import Iterator
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Connection
+from sqlalchemy import text
+from sqlalchemy.engine import Connection, Engine
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
@@ -40,15 +40,9 @@ EXPECTED_SUSPICIOUS_IDS = {
 
 
 @pytest.fixture(scope="module")
-def conn() -> Iterator[Connection]:
-    if not TEST_DATABASE_URL:
-        pytest.skip("TEST_DATABASE_URL is not set")
-    engine = create_engine(TEST_DATABASE_URL)
-    try:
-        with engine.connect() as connection:
-            yield connection
-    finally:
-        engine.dispose()
+def conn(db_engine: Engine) -> Iterator[Connection]:
+    with db_engine.connect() as connection:
+        yield connection
 
 
 def test_restaurant_count(conn: Connection) -> None:

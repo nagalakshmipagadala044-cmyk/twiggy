@@ -1,0 +1,1 @@
+"""Catalog REST routes package."""
