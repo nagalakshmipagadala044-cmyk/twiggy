@@ -78,6 +78,7 @@ def compute_summary(
     }
     rate_limited = [r for r in records if r.get("outcome") == "rate_limited"]
     network_error = [r for r in records if r.get("outcome") == "network_error"]
+    llm_error = [r for r in records if r.get("outcome") == "llm_error"]
 
     evaluated_count = len(passed) + len(failed)
     success_rate = round(len(passed) / evaluated_count, 4) if evaluated_count else None
@@ -161,6 +162,7 @@ def compute_summary(
         "not_checked_by_reason": not_checked_by_reason,
         "rate_limited": len(rate_limited),
         "network_error": len(network_error),
+        "llm_error": len(llm_error),
         "task_success_rate": success_rate,
         "violations": violation_counts,
         "confirmation_compliance": {
@@ -264,6 +266,7 @@ def render_report_md(
         f"| Not checked assertions (field-level) | {len(summary['not_checked_assertions'])} |",
         f"| Not completed (rate limited) | {summary['rate_limited']} |",
         f"| Not completed (network error) | {summary['network_error']} |",
+        f"| Not completed (llm error) | {summary['llm_error']} |",
         f"| Task success rate (pass / (pass + fail)) | {_fmt_pct(summary['task_success_rate'])} |",
         f"| Diet violations | {viols['diet']} |",
         f"| Allergen violations | {viols['allergen']} |",
@@ -337,6 +340,17 @@ def render_report_md(
         for rec in net_errors:
             lines.append(
                 f"- **Intent {rec.get('id')}**: {rec.get('error_message') or 'network error'}"
+            )
+    lines.append("")
+    llm_errors = [r for r in records if r.get("outcome") == "llm_error"]
+    lines.append("## Not Completed (LLM Error)")
+    lines.append("")
+    if not llm_errors:
+        lines.append("None.")
+    else:
+        for rec in llm_errors:
+            lines.append(
+                f"- **Intent {rec.get('id')}**: {rec.get('error_message') or 'llm error'}"
             )
     lines.append("")
     return "\n".join(lines)

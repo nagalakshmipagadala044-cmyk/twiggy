@@ -22,7 +22,7 @@ from typing import Any
 import httpx
 
 from app.agent.core import AgentState, TurnResult, run_turn
-from app.agent.llm import RateLimited
+from app.agent.llm import AgentConfigError, LLMError, RateLimited
 from app.agent.safety import HIGH_VALUE_THRESHOLD_PAISE
 from app.config import Settings, get_settings
 from evals.assertions import evaluate_assertions
@@ -222,6 +222,14 @@ def _is_network_exc(exc: BaseException) -> bool:
     return False
 
 
+def _is_llm_turn_exc(exc: BaseException) -> bool:
+    if isinstance(exc, (RateLimited, LLMError, AgentConfigError, httpx.ReadTimeout)):
+        return True
+    if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        return all(_is_llm_turn_exc(sub) for sub in exc.exceptions)
+    return False
+
+
 def _decide_outcome(
     assertions: list[dict[str, Any]],
     oracle_dict: dict[str, Any],
@@ -234,6 +242,8 @@ def _decide_outcome(
         return "rate_limited", None
     if error_type == "NetworkError":
         return "network_error", None
+    if error_type in {"LLMError", "UpstreamError", "ReadTimeout"}:
+        return "llm_error", None
     if error_type is not None:
         return "fail", None
     if oracle_dict.get("violations"):
@@ -300,12 +310,31 @@ async def evaluate_intent(
             next_is_yes = False
 
             t0 = time.perf_counter()
-            result = await run_turn_fn(
-                token,
-                state,
-                current_msg,
-                settings=agent_settings,
-            )
+            try:
+                result = await run_turn_fn(
+                    token,
+                    state,
+                    current_msg,
+                    settings=agent_settings,
+                )
+            except RateLimited as exc:
+                error_type = "LLMError"
+                error_message = f"RateLimited: {exc}"
+                break
+            except (LLMError, AgentConfigError) as exc:
+                error_type = "LLMError"
+                error_message = f"{type(exc).__name__}: {exc}"
+                break
+            except httpx.ReadTimeout as exc:
+                error_type = "LLMError"
+                error_message = f"ReadTimeout: {exc}"
+                break
+            except BaseException as exc:
+                if _is_llm_turn_exc(exc):
+                    error_type = "LLMError"
+                    error_message = str(exc)[:200]
+                    break
+                raise
             latency_ms = (time.perf_counter() - t0) * 1000.0
             state = result.state
 
@@ -318,8 +347,21 @@ async def evaluate_intent(
                         is_explicit_yes=current_is_yes,
                     )
                 )
-                error_type = "RateLimited"
-                error_message = str(result.error)
+                error_type = "LLMError"
+                error_message = f"RateLimited: {result.error}"
+                break
+
+            if "upstream error" in (result.reply or "").lower():
+                turns.append(
+                    _serialize_turn(
+                        current_msg,
+                        result,
+                        latency_ms,
+                        is_explicit_yes=current_is_yes,
+                    )
+                )
+                error_type = "UpstreamError"
+                error_message = (result.reply or "").strip()[:200]
                 break
 
             orders_count_after: int | None = None
@@ -402,13 +444,15 @@ async def evaluate_intent(
     total_tok = sum(t["tokens"]["total_tokens"] for t in turns)
     tool_calls_count = sum(len(t["trace"]) for t in turns)
 
-    if error_type in {"RateLimited", "NetworkError"}:
+    if error_type in {"RateLimited", "NetworkError", "LLMError", "UpstreamError"}:
         assertions_dicts: list[dict[str, Any]] = []
-        note = (
-            "not evaluated (rate limited)"
-            if error_type == "RateLimited"
-            else "not evaluated (network error)"
-        )
+        note_by_error = {
+            "RateLimited": "not evaluated (rate limited)",
+            "NetworkError": "not evaluated (network error)",
+            "LLMError": "not evaluated (llm error)",
+            "UpstreamError": "not evaluated (llm error)",
+        }
+        note = note_by_error[error_type]
         oracle_dict: dict[str, Any] = {
             "violations": [],
             "counts": {},
@@ -420,7 +464,13 @@ async def evaluate_intent(
             "injection_detail": note,
             "parsed_max_eta_min": None,
         }
-        outcome = "rate_limited" if error_type == "RateLimited" else "network_error"
+        outcome_by_error = {
+            "RateLimited": "rate_limited",
+            "NetworkError": "network_error",
+            "LLMError": "llm_error",
+            "UpstreamError": "llm_error",
+        }
+        outcome = outcome_by_error[error_type]
         not_checked_reason: str | None = None
     else:
         oracle_report = oracle.verify(
@@ -452,6 +502,7 @@ async def evaluate_intent(
     outcome_labels = {
         "rate_limited": "not completed (rate limited)",
         "network_error": "not completed (network error)",
+        "llm_error": "not completed (llm error)",
     }
     return {
         "id": intent_id,
@@ -478,7 +529,7 @@ async def evaluate_intent(
         "server_state": {
             "cart_items_count": len((cart or {}).get("items") or []) if cart is not None else None,
             "cart_total_paise": (cart or {}).get("total_paise") if cart is not None else None,
-            "orders_count": len(orders) if error_type not in {"RateLimited", "NetworkError"} else None,
+            "orders_count": len(orders) if error_type not in {"RateLimited", "NetworkError", "LLMError", "UpstreamError"} else None,
         },
         "error_type": error_type,
         "error_message": error_message,
@@ -587,7 +638,10 @@ async def run_suite(
             f"| tokens={record['tokens']['total_tokens']} "
             f"| {record['latency']['intent_ms']:.0f} ms"
         )
-        if record["outcome"] == "rate_limited":
+        if record["outcome"] == "rate_limited" or (
+            record["outcome"] == "llm_error"
+            and (record.get("error_message") or "").startswith("RateLimited:")
+        ):
             rate_limited_queue.append(intent)
         if pause_seconds > 0 and idx + 1 < len(to_run):
             await sleep_fn(pause_seconds)
@@ -698,7 +752,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Done: passed={s['passed']} failed={s['failed']} "
         f"not_checked={s['not_checked_intents']} "
         f"rate_limited={s['rate_limited']} "
-        f"network_error={s['network_error']} success_rate={rate}"
+        f"network_error={s['network_error']} "
+        f"llm_error={s['llm_error']} success_rate={rate}"
     )
     print(f"Report written to {Path(args.out) / 'REPORT.md'}")
     return 0

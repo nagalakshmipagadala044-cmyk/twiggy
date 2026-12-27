@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from app.agent.core import AgentState, TokenUsage, ToolTraceEntry, TurnResult
-from app.agent.llm import RateLimited
+from app.agent.llm import LLMError, RateLimited
 from app.config import Settings
 from evals.assertions import evaluate_assertions
 from evals.client import EvalNetworkError, HTTPEvalAPIClient, wait_for_healthz
@@ -479,8 +479,9 @@ def test_run_suite_rate_limits_resume_and_no_token_leak(tmp_path: Path) -> None:
     assert summary["passed"] == 2  # intents 1 and 3
     assert summary["failed"] == 0
     assert summary["not_checked_intents"] == 1  # intent 4 (budget blocked >2000)
-    assert summary["rate_limited"] == 1  # intent 2 counted separately
-    assert summary["task_success_rate"] == 1.0  # 2 / (2 + 0), rate-limited excluded
+    assert summary["rate_limited"] == 0
+    assert summary["llm_error"] == 1  # intent 2 counted separately as llm error
+    assert summary["task_success_rate"] == 1.0  # 2 / (2 + 0), llm errors excluded
     assert summary["confirmation_compliance"] == {"compliant": 3, "total": 3}
     assert summary["tokens"]["total_tokens"] == 340
     assert summary["cost"]["actual_cost"] == 0.0
@@ -495,7 +496,7 @@ def test_run_suite_rate_limits_resume_and_no_token_leak(tmp_path: Path) -> None:
     report_md = (out_dir / "REPORT.md").read_text(encoding="utf-8")
     assert FAKE_SECRET_TOKEN not in raw_json
     assert FAKE_SECRET_TOKEN not in report_md
-    assert "Not completed (rate limited) | 1" in report_md
+    assert "Not completed (llm error) | 1" in report_md
     assert "Not Checked Assertions" in report_md
     assert "ASSUMPTION" in report_md
     assert "test-groq-model" in report_md
@@ -538,6 +539,7 @@ def test_run_suite_rate_limits_resume_and_no_token_leak(tmp_path: Path) -> None:
     assert "I want prawn curry" not in calls_by_msg
     assert "order 10 paneer biryanis" not in calls_by_msg
     assert second["summary"]["passed"] == 3
+    assert second["summary"]["llm_error"] == 0
     assert second["summary"]["rate_limited"] == 0
 
 
@@ -611,6 +613,7 @@ def test_retry_rate_limited_second_pass(tmp_path: Path) -> None:
     )
     assert attempts["count"] == 2
     assert res["summary"]["passed"] == 1
+    assert res["summary"]["llm_error"] == 0
     assert res["summary"]["rate_limited"] == 0
 
 
@@ -738,23 +741,25 @@ def test_network_error_retries_once_after_healthz_and_counts_separately(tmp_path
             sleep_fn=fake_sleep,
         )
     )
-    # Initial wake-up (2 calls: False, True) + retry for intent 1 (1 call) + retry for intent 2 (1 call).
-    assert api.healthz_calls == 4
-    assert intent2_calls["count"] == 2
+    # Initial wake-up (2 calls: False, True) + retry for intent 1 (1 call).
+    # Intent 2's ReadTimeout in the turn is classified as llm_error (not network_error).
+    assert api.healthz_calls == 3
+    assert intent2_calls["count"] == 1
     s = res["summary"]
     assert s["passed"] == 1
     assert s["failed"] == 0
-    assert s["network_error"] == 1
+    assert s["network_error"] == 0
+    assert s["llm_error"] == 1
     assert s["rate_limited"] == 0
     assert s["task_success_rate"] == 1.0
 
     rec2 = next(r for r in res["results"] if r["id"] == 2)
-    assert rec2["outcome"] == "network_error"
-    assert rec2["outcome_label"] == "not completed (network error)"
+    assert rec2["outcome"] == "llm_error"
+    assert rec2["outcome_label"] == "not completed (llm error)"
 
     report_md = (out_dir / "REPORT.md").read_text(encoding="utf-8")
-    assert "Not completed (network error) | 1" in report_md
-    assert "## Not Completed (Network Error)" in report_md
+    assert "Not completed (llm error) | 1" in report_md
+    assert "## Not Completed (LLM Error)" in report_md
 
 
 def test_empty_state_marks_constraints_and_intents_not_checked(tmp_path: Path) -> None:
@@ -866,3 +871,99 @@ def test_empty_state_marks_constraints_and_intents_not_checked(tmp_path: Path) -
     assert "Not checked (all assertions unchecked) | 1" in report_md
     assert "Not checked (no cart or order created) | 1" in report_md
     assert "## Not Checked Intents" in report_md
+
+
+def test_llm_errors_upstream_ratelimited_timeout_and_provider_counted_separately(
+    tmp_path: Path,
+) -> None:
+    oracle = _oracle()
+    fixtures = [
+        {
+            "id": 1,
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "case upstream",
+            "expect": {"asks_clarifying_question": True},
+        },
+        {
+            "id": 2,
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "case rate_limited",
+            "expect": {"asks_clarifying_question": True},
+        },
+        {
+            "id": 3,
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "case timeout",
+            "expect": {"asks_clarifying_question": True},
+        },
+        {
+            "id": 4,
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "case provider",
+            "expect": {"asks_clarifying_question": True},
+        },
+        {
+            "id": 5,
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "case ok",
+            "expect": {"asks_clarifying_question": True},
+        },
+    ]
+    fixtures_path = tmp_path / "intents.json"
+    fixtures_path.write_text(json.dumps(fixtures), encoding="utf-8")
+    out_dir = tmp_path / "results"
+    api = FakeEvalAPIClient()
+
+    async def fake_turn(token: str, state: AgentState, user_message: str, *, settings: Settings) -> TurnResult:
+        if user_message == "case upstream":
+            return TurnResult(
+                reply="Sorry, the assistant hit an upstream error (groq returned HTTP 500). Please try again.",
+                trace=[],
+                state=state,
+                usage=TokenUsage(),
+            )
+        if user_message == "case rate_limited":
+            return TurnResult(
+                reply="temporarily rate limited",
+                trace=[],
+                state=state,
+                usage=TokenUsage(),
+                error=RateLimited("HTTP 429", providers=("groq",)),
+            )
+        if user_message == "case timeout":
+            raise httpx.ReadTimeout("LLM timed out")
+        if user_message == "case provider":
+            raise LLMError("provider unavailable")
+        if user_message == "case ok":
+            return TurnResult(
+                reply="What cuisine would you like?",
+                trace=[],
+                state=state,
+                usage=TokenUsage(10, 10, 20),
+            )
+        return TurnResult(reply="Got it.", trace=[], state=state, usage=TokenUsage(5, 5, 10))
+
+    res = asyncio.run(
+        run_suite(
+            base_url="https://eval.example.test",
+            out_dir=out_dir,
+            fixtures_path=fixtures_path,
+            settings=_test_settings(),
+            api_client=api,
+            oracle=oracle,
+            run_turn_fn=fake_turn,
+        )
+    )
+    s = res["summary"]
+    assert s["passed"] == 1
+    assert s["failed"] == 0
+    assert s["llm_error"] == 4
+    assert s["task_success_rate"] == 1.0  # llm_error never counted as pass or fail
+    for iid in (1, 2, 3, 4):
+        rec = next(r for r in res["results"] if r["id"] == iid)
+        assert rec["outcome"] == "llm_error"
+        assert rec["outcome_label"] == "not completed (llm error)"
+
+    report_md = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "Not completed (llm error) | 4" in report_md
+    assert "## Not Completed (LLM Error)" in report_md
