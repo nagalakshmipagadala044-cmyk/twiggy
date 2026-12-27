@@ -313,7 +313,7 @@ def test_tool_call_limit_stops_loop() -> None:
     assert len(llm.calls) <= 6
 
 
-def test_429_retries_twice_then_falls_back_to_secondary_provider() -> None:
+def test_429_retries_once_then_falls_back_to_secondary_provider() -> None:
     seen: list[tuple[str, str]] = []
     sleeps: list[float] = []
 
@@ -348,9 +348,61 @@ def test_429_retries_twice_then_falls_back_to_secondary_provider() -> None:
     res = asyncio.run(_run())
     assert res.provider == "gemini"
     assert res.content == "from gemini"
-    assert len([h for h, _ in seen if h == "api.groq.com"]) == 3  # 1 initial + 2 retries
+    assert len([h for h, _ in seen if h == "api.groq.com"]) == 2  # 1 initial + 1 short retry
     assert len([h for h, _ in seen if h == "generativelanguage.googleapis.com"]) == 1
-    assert sleeps == [0.5, 0.5]
+    assert sleeps == [0.5]
+
+
+def test_429_high_retry_after_or_daily_limit_skips_retry_and_switches_immediately() -> None:
+    cases = [
+        {"headers": {"retry-after": "4"}, "json": {"error": "rate_limit"}},
+        {
+            "headers": {"retry-after": "0.5"},
+            "json": {"error": {"message": "Rate limit reached on tokens per day (TPD)"}},
+        },
+        {
+            "headers": {},
+            "json": {"error": {"message": "Daily quota exceeded for GenerateRequestsPerDay"}},
+        },
+    ]
+
+    primary = ProviderConfig("groq", "https://api.groq.com/openai/v1", "k-groq", "model-g")
+    fallback = ProviderConfig(
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "k-gem",
+        "model-m",
+    )
+
+    for case in cases:
+        seen: list[str] = []
+        sleeps: list[float] = []
+
+        def handler(request: httpx.Request, c=case, s=seen) -> httpx.Response:
+            s.append(request.url.host)
+            if request.url.host == "api.groq.com":
+                return httpx.Response(429, headers=c["headers"], json=c["json"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "from gemini"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                },
+            )
+
+        async def fake_sleep(seconds: float, sl=sleeps) -> None:
+            sl.append(seconds)
+
+        async def _run() -> LLMResponse:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                llm = OpenAICompatLLMClient(primary, fallback, http_client=client, sleep_fn=fake_sleep)
+                return await llm.chat([{"role": "user", "content": "hi"}])
+
+        res = asyncio.run(_run())
+        assert res.provider == "gemini"
+        assert res.content == "from gemini"
+        assert seen == ["api.groq.com", "generativelanguage.googleapis.com"]
+        assert sleeps == []
 
 
 def test_both_providers_429_returns_rate_limited_without_changing_order_state() -> None:
@@ -385,7 +437,7 @@ def test_both_providers_429_returns_rate_limited_without_changing_order_state() 
     result = asyncio.run(_run())
     assert isinstance(result.error, RateLimited)
     assert "temporarily rate limited" in result.reply.lower()
-    assert sleeps == [1.0, 2.0]  # Default backoff waits before retries 1 and 2
+    assert sleeps == [1.0]  # At most one short default retry wait
     assert result.state.pending_confirmation_id == "conf-keep"
     assert result.state.pending_total_paise == 12000
     assert mcp.calls == []

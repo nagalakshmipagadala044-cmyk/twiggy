@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -15,11 +16,16 @@ PROVIDER_BASE_URLS: dict[str, str] = {
     "groq": "https://api.groq.com/openai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
 }
-DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)
-MAX_429_RETRIES = 2
-MAX_RETRY_AFTER_SECONDS = 60.0
+DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0,)
+MAX_429_RETRIES = 1
+MAX_FAST_RETRY_AFTER_SECONDS = 3.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_TOKENS = 400
+
+_DAILY_LIMIT_RE = re.compile(
+    r"\b(?:daily|per[\s_]?day|tpd|rpd)\b|perday",
+    re.IGNORECASE,
+)
 
 
 class AgentConfigError(ValueError):
@@ -124,16 +130,21 @@ def resolve_fallback_config(settings: Settings, primary: ProviderConfig) -> Prov
     return resolve_provider_config(settings, fallback, "LLM_FALLBACK_PROVIDER")
 
 
-def _parse_retry_after(header_value: str | None, fallback_seconds: float) -> float:
+def _parse_retry_after_header(header_value: str | None) -> float | None:
     if not header_value:
-        return fallback_seconds
+        return None
     try:
         delay = float(header_value.strip())
     except ValueError:
-        return fallback_seconds
+        return None
     if delay < 0:
-        return fallback_seconds
-    return min(delay, MAX_RETRY_AFTER_SECONDS)
+        return None
+    return delay
+
+
+def _is_daily_limit(response: httpx.Response) -> bool:
+    """Return True if a 429 response body indicates a daily quota/limit."""
+    return bool(_DAILY_LIMIT_RE.search(response.text or ""))
 
 
 def _prepare_messages_for_provider(
@@ -301,14 +312,16 @@ class OpenAICompatLLMClient:
                 raise LLMError(f"{cfg.provider} request failed: {type(exc).__name__}") from None
 
             if response.status_code == 429:
-                if attempt < max_429_retries:
+                retry_after = _parse_retry_after_header(response.headers.get("retry-after"))
+                skip_retry = (
+                    (retry_after is not None and retry_after > MAX_FAST_RETRY_AFTER_SECONDS)
+                    or _is_daily_limit(response)
+                )
+                if not skip_retry and attempt < max_429_retries:
                     fallback_wait = DEFAULT_RETRY_BACKOFF_SECONDS[
                         min(attempt, len(DEFAULT_RETRY_BACKOFF_SECONDS) - 1)
                     ]
-                    wait_seconds = _parse_retry_after(
-                        response.headers.get("retry-after"),
-                        fallback_wait,
-                    )
+                    wait_seconds = retry_after if retry_after is not None else fallback_wait
                     await self._sleep(wait_seconds)
                     continue
                 raise RateLimited(
@@ -332,7 +345,7 @@ class OpenAICompatLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
-        """Send a chat completions request, retrying 429 twice before fallback."""
+        """Send a chat completions request, retrying at most once on short 429 before fallback."""
         owns_client = self._external_client is None
         client = self._external_client or httpx.AsyncClient(timeout=self._timeout)
         try:
