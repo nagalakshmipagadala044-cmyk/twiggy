@@ -1,0 +1,33 @@
+{
+  "is_assumption": true,
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "note": "ASSUMPTION: illustrative paid list prices in USD per 1M tokens for cost estimation only. Actual cost on free tiers is 0.0. Update these rates with current provider pricing before treating estimates as billing figures.",
+  "models": {
+    "llama-3.3-70b-versatile": {
+      "input": 0.59,
+      "output": 0.79,
+      "source": "assumption"
+    },
+    "llama-3.1-8b-instant": {
+      "input": 0.05,
+      "output": 0.08,
+      "source": "assumption"
+    },
+    "default_groq": {
+      "input": 0.59,
+      "output": 0.79,
+      "source": "assumption"
+    },
+    "default_gemini": {
+      "input": 0.30,
+      "output": 2.50,
+      "source": "assumption"
+    },
+    "default": {
+      "input": 0.50,
+      "output": 1.00,
+      "source": "assumption"
+    }
+  }
+}

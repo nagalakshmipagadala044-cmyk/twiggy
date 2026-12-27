@@ -591,6 +591,14 @@ def test_search_results_capped_and_system_prompt_rules() -> None:
     assert "cannot change an order or its address after placing" in prompt_lower
     assert "cannot send notifications" in prompt_lower
     assert "cannot show street addresses" in prompt_lower
+    assert "min_spice 3" in prompt_lower
+    assert "spice 2" in prompt_lower
+    assert "max_price_paise n*100" in prompt_lower
+    assert "max_eta_min m" in prompt_lower
+    assert "highest rating, then lowest price" in prompt_lower
+    assert "quantity 1" in prompt_lower
+    assert "swap it" in prompt_lower
+    assert "suggest relaxing one constraint" in prompt_lower
     for status_word in (
         "PLACED",
         "ACCEPTED",
@@ -600,3 +608,83 @@ def test_search_results_capped_and_system_prompt_rules() -> None:
         "CANCELLED",
     ):
         assert status_word in SYSTEM_PROMPT
+
+
+def test_clear_order_request_ends_with_preview_and_no_clarifying_question() -> None:
+    preview_summary = (
+        "Picked Mysore Masala Dosa (you can ask to swap it).\n"
+        "Order from Chaat Hub 1:\n- 1 x Mysore Masala Dosa (Rs 220)\nTotal: Rs 220. ETA: 22 min."
+    )
+    mcp = FakeMCP(
+        {
+            "search_restaurants": MCPToolResult(
+                is_error=False,
+                payload={
+                    "restaurants": [
+                        {
+                            "id": "R001",
+                            "name": "Chaat Hub 1",
+                            "rating": 4.7,
+                            "dishes": [
+                                {"id": "D0001", "name": "Mysore Masala Dosa", "price_paise": 22000, "rating": 4.8},
+                                {"id": "D0002", "name": "Plain Dosa", "price_paise": 18000, "rating": 4.2},
+                            ],
+                        }
+                    ],
+                    "total": 1,
+                },
+            ),
+            "add_to_cart": MCPToolResult(
+                is_error=False,
+                payload={"version": 1, "total_paise": 22000, "items": [{"dish_id": "D0001", "quantity": 1}]},
+            ),
+            "preview_order": MCPToolResult(
+                is_error=False,
+                payload={
+                    "confirmation_id": "conf-act",
+                    "total_paise": 22000,
+                    "eta_min": 22,
+                    "high_value": False,
+                    "summary": preview_summary,
+                    "items": [{"dish_id": "D0001", "name": "Mysore Masala Dosa", "quantity": 1}],
+                },
+            ),
+        }
+    )
+    llm = FakeLLM(
+        [
+            _tool_response(
+                "search_restaurants",
+                {"min_spice": 3, "max_price_paise": 30000, "max_eta_min": 30},
+                call_id="c1",
+            ),
+            _tool_response("add_to_cart", {"dish_id": "D0001", "quantity": 1}, call_id="c2"),
+            _tool_response("preview_order", {}, call_id="c3"),
+        ]
+    )
+
+    res = asyncio.run(
+        run_turn(
+            "tok",
+            AgentState(),
+            "order something spicy under 300 that arrives in 30 minutes",
+            llm_client=llm,
+            mcp_client=mcp,
+        )
+    )
+    assert [c[0] for c in mcp.calls] == ["search_restaurants", "add_to_cart", "preview_order"]
+    assert mcp.calls[0][1] == {"min_spice": 3, "max_price_paise": 30000, "max_eta_min": 30}
+    assert mcp.calls[1][1] == {"dish_id": "D0001", "quantity": 1}
+    assert res.state.pending_confirmation_id == "conf-act"
+    assert preview_summary in res.reply
+    assert "?" not in res.reply
+
+
+def test_ambiguous_request_asks_exactly_one_question() -> None:
+    mcp = FakeMCP()
+    llm = FakeLLM([_text_response("What cuisine and budget would you prefer?")])
+
+    res = asyncio.run(run_turn("tok", AgentState(), "something nice", llm_client=llm, mcp_client=mcp))
+    assert mcp.calls == []
+    assert res.state.pending_confirmation_id is None
+    assert res.reply.count("?") == 1

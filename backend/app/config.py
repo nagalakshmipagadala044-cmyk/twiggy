@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = Field(default=None, repr=False)
     gemini_model: str | None = None
     mcp_url: str | None = None
+    eval_base_url: str | None = None
 
     @field_validator("cors_origins", mode="before")
     @classmethod
