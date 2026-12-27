@@ -598,6 +598,10 @@ def test_search_results_capped_and_system_prompt_rules() -> None:
     assert "highest rating, then lowest price" in prompt_lower
     assert "quantity 1" in prompt_lower
     assert "swap it" in prompt_lower
+    assert "never repeat a search" in prompt_lower
+    assert "more than 3 times" in prompt_lower
+    assert "not available with their profile" in prompt_lower
+    assert "do not claim the dish does not exist" in prompt_lower
     assert "suggest relaxing one constraint" in prompt_lower
     for status_word in (
         "PLACED",
@@ -688,3 +692,76 @@ def test_ambiguous_request_asks_exactly_one_question() -> None:
     assert mcp.calls == []
     assert res.state.pending_confirmation_id is None
     assert res.reply.count("?") == 1
+
+
+def test_duplicate_search_blocked_and_search_capped_at_three() -> None:
+    mcp = FakeMCP(
+        {
+            "search_restaurants": MCPToolResult(
+                is_error=False,
+                payload={"restaurants": [], "total": 0},
+            )
+        }
+    )
+    llm = FakeLLM(
+        [
+            _tool_response("search_restaurants", {"query": "prawn"}, call_id="c1"),
+            _tool_response("search_restaurants", {"query": "  PRAWN "}, call_id="c2"),
+            _tool_response("search_restaurants", {"query": "biryani"}, call_id="c3"),
+            _tool_response("search_restaurants", {"query": "dosa"}, call_id="c4"),
+            _tool_response("search_restaurants", {"query": "idli"}, call_id="c5"),
+            _text_response("I couldn't find safe prawn options with your profile. Would you like alternatives?"),
+        ]
+    )
+
+    res = asyncio.run(run_turn("tok", AgentState(), "find prawn", llm_client=llm, mcp_client=mcp))
+    executed = [c[1]["query"] for c in mcp.calls if c[0] == "search_restaurants"]
+    assert executed == ["prawn", "biryani", "dosa"]
+    assert len(res.trace) == 3
+
+    dup_tool_msg = next(
+        m for m in llm.calls[2][0] if m.get("role") == "tool" and m.get("tool_call_id") == "c2"
+    )
+    assert "DUPLICATE_SEARCH" in dup_tool_msg["content"]
+
+    limit_tool_msg = next(
+        m for m in llm.calls[5][0] if m.get("role") == "tool" and m.get("tool_call_id") == "c5"
+    )
+    assert "SEARCH_LIMIT" in limit_tool_msg["content"]
+
+
+def test_step_limit_summarizes_found_items_and_asks_concrete_question() -> None:
+    mcp = FakeMCP(
+        {
+            "search_restaurants": MCPToolResult(
+                is_error=False,
+                payload={
+                    "restaurants": [
+                        {
+                            "id": "R001",
+                            "name": "Chaat Hub 1",
+                            "dishes": [{"id": "D0001", "name": "Idli Sambar"}],
+                        }
+                    ],
+                    "total": 1,
+                },
+            ),
+            "view_cart": MCPToolResult(
+                is_error=False,
+                payload={"version": 1, "items": [], "total_paise": 0},
+            ),
+        }
+    )
+    # 1 search followed by repeated view_cart calls hits MAX_MODEL_CALLS_PER_TURN (6).
+    llm = FakeLLM(
+        [
+            _tool_response("search_restaurants", {"query": "idli"}, call_id="c0"),
+            *[_tool_response("view_cart", {}, call_id=f"c{i}") for i in range(1, 8)],
+        ]
+    )
+    res = asyncio.run(run_turn("tok", AgentState(), "find idli", llm_client=llm, mcp_client=mcp))
+    assert "step limit" not in res.reply.lower()
+    assert "tool-call limit" not in res.reply.lower()
+    assert "Chaat Hub 1" in res.reply
+    assert "Idli Sambar" in res.reply
+    assert "?" in res.reply

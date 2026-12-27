@@ -36,6 +36,7 @@ from app.config import Settings, get_settings
 
 MAX_TOOL_CALLS_PER_TURN = 8
 MAX_MODEL_CALLS_PER_TURN = 6
+MAX_SEARCH_CALLS_PER_TURN = 3
 MAX_HISTORY_MESSAGES = 8
 
 
@@ -129,6 +130,84 @@ async def _timed_tool_call(
         )
     )
     return res
+
+
+def _canonical_search_key(arguments: dict[str, Any]) -> str:
+    """Normalize search_restaurants arguments so identical searches are detected."""
+    normalized: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if value is None:
+            continue
+        if isinstance(value, str):
+            stripped = " ".join(value.strip().lower().split())
+            if stripped:
+                normalized[key] = stripped
+        elif isinstance(value, list):
+            items = sorted(
+                " ".join(str(v).strip().lower().split())
+                for v in value
+                if str(v).strip()
+            )
+            if items:
+                normalized[key] = items
+        else:
+            normalized[key] = value
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+
+
+def _record_found_options(
+    tool_name: str,
+    safe_payload: dict[str, Any],
+    found_labels: list[str],
+) -> None:
+    if tool_name == "search_restaurants":
+        for rest in safe_payload.get("restaurants") or []:
+            if not isinstance(rest, dict):
+                continue
+            rname = str(rest.get("name") or "").strip()
+            dishes = [
+                str(d.get("name")).strip()
+                for d in (rest.get("dishes") or [])[:2]
+                if isinstance(d, dict) and d.get("name")
+            ]
+            label = f"{rname} ({', '.join(dishes)})" if rname and dishes else (rname or ", ".join(dishes))
+            if label and label not in found_labels:
+                found_labels.append(label)
+    elif tool_name == "get_menu":
+        rname = str(safe_payload.get("name") or safe_payload.get("restaurant_id") or "").strip()
+        dishes = [
+            str(d.get("name")).strip()
+            for d in (safe_payload.get("dishes") or [])[:3]
+            if isinstance(d, dict) and d.get("name")
+        ]
+        if dishes:
+            label = f"{rname}: {', '.join(dishes)}" if rname else ", ".join(dishes)
+            if label not in found_labels:
+                found_labels.append(label)
+
+
+def _build_progress_fallback(
+    trace: list[ToolTraceEntry],
+    found_labels: list[str],
+    empty_queries: list[str],
+) -> str:
+    """Summarize real progress so far and ask one concrete question."""
+    if found_labels:
+        sample = "; ".join(found_labels[:3])
+        return f"So far I found: {sample}. Which one would you like me to add to your cart?"
+    if empty_queries:
+        shown = ", ".join(f"'{q}'" for q in empty_queries[:2])
+        return (
+            f"No matching options were returned for {shown} with your current profile and filters. "
+            "Would you like me to browse safe alternatives or relax one filter?"
+        )
+    if trace:
+        last = trace[-1]
+        return (
+            f"So far I checked {last.tool} ({last.result_summary}). "
+            "Would you like me to try a different cuisine, dish, or price limit?"
+        )
+    return "I haven't picked a dish yet. Which cuisine, dish, or price limit would you like me to try?"
 
 
 def _build_default_mcp_client(token: str, settings: Settings) -> StreamableHTTPMCPClient:
@@ -250,6 +329,10 @@ async def run_turn(
 
     tool_calls_used = 0
     model_calls_used = 0
+    searches_used = 0
+    seen_search_keys: set[str] = set()
+    found_labels: list[str] = []
+    empty_queries: list[str] = []
     blocked_dishes_this_turn: set[str] = set()
     last_guardrail_reply: str | None = None
 
@@ -316,8 +399,8 @@ async def run_turn(
 
         for tc in response.tool_calls:
             if tool_calls_used >= MAX_TOOL_CALLS_PER_TURN:
-                stop_reply = last_guardrail_reply or (
-                    "I reached the tool-call limit for this turn. Please tell me how you'd like to continue."
+                stop_reply = last_guardrail_reply or _build_progress_fallback(
+                    trace, found_labels, empty_queries
                 )
                 working_messages.append(
                     {
@@ -388,6 +471,46 @@ async def run_turn(
                 )
                 continue
 
+            # Never repeat an identical search or exceed 3 searches in a single turn.
+            if tc.name == "search_restaurants":
+                search_key = _canonical_search_key(tc.arguments)
+                if search_key in seen_search_keys:
+                    err_payload = {
+                        "code": "DUPLICATE_SEARCH",
+                        "message": "This exact search was already run in this turn; use previous results or ask one concrete question.",
+                        "details": None,
+                        "retryable": False,
+                    }
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": json.dumps(err_payload, separators=(",", ":")),
+                            "_summary": "ERROR DUPLICATE_SEARCH",
+                        }
+                    )
+                    continue
+                if searches_used >= MAX_SEARCH_CALLS_PER_TURN:
+                    err_payload = {
+                        "code": "SEARCH_LIMIT",
+                        "message": "Maximum of 3 searches per turn reached; reply using what was found so far and ask one concrete question.",
+                        "details": None,
+                        "retryable": False,
+                    }
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": json.dumps(err_payload, separators=(",", ":")),
+                            "_summary": "ERROR SEARCH_LIMIT",
+                        }
+                    )
+                    continue
+                seen_search_keys.add(search_key)
+                searches_used += 1
+
             # Any add_to_cart attempt after a preview invalidates the pending confirmation.
             if tc.name == "add_to_cart" and current_state.pending_confirmation_id is not None:
                 current_state.clear_pending_confirmation()
@@ -407,6 +530,13 @@ async def run_turn(
                 _record_dish_ids(current_state, tc.name, res.payload)
 
             safe_payload = compact_tool_payload(tc.name, res.payload, is_error=res.is_error)
+            if not res.is_error:
+                _record_found_options(tc.name, safe_payload, found_labels)
+                if tc.name == "search_restaurants" and not (safe_payload.get("restaurants") or []):
+                    raw_q = tc.arguments.get("query") or tc.arguments.get("cuisine") or "your filters"
+                    q_label = str(raw_q).strip()
+                    if q_label and q_label not in empty_queries:
+                        empty_queries.append(q_label)
             working_messages.append(
                 {
                     "role": "tool",
@@ -448,8 +578,8 @@ async def run_turn(
                     usage=usage,
                 )
 
-    limit_reply = last_guardrail_reply or (
-        "I reached the step limit for this turn. Please tell me how you'd like to continue."
+    limit_reply = last_guardrail_reply or _build_progress_fallback(
+        trace, found_labels, empty_queries
     )
     working_messages.append({"role": "assistant", "content": limit_reply})
     current_state.messages = working_messages

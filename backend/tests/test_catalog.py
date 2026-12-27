@@ -481,3 +481,70 @@ def test_different_profiles_receive_different_menus(
     assert strict_ids != open_ids
     assert strict_ids.issubset(open_ids)
     assert m_strict.json()["hidden_count"] > m_open.json()["hidden_count"]
+
+
+def test_query_matches_restaurant_cuisine_or_dish_and_cuisine_is_partial(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+    catalog_users: dict,
+) -> None:
+    _, blr_headers = _make_user(client, catalog_users, diet="nonveg", city="Bengaluru")
+    _, shellfish_headers = _make_user(
+        client,
+        catalog_users,
+        diet="nonveg",
+        allergens=["shellfish"],
+        city="Chennai",
+    )
+
+    with db_session_factory() as db:
+        suspicious_descs = list(
+            db.scalars(
+                select(Restaurant.description).where(Restaurant.id.in_(SUSPICIOUS_IDS))
+            ).all()
+        )
+        shellfish_dish_ids = set(
+            db.scalars(
+                select(DishAllergen.dish_id).where(DishAllergen.allergen == "shellfish")
+            ).all()
+        )
+        indian_cuisines = set(
+            db.scalars(
+                select(Restaurant.cuisine).where(
+                    Restaurant.city == "Bengaluru",
+                    Restaurant.is_open.is_(True),
+                    Restaurant.cuisine.ilike("%indian%"),
+                )
+            ).all()
+        )
+
+    biryani_resp = client.get("/api/restaurants?query=biryani&limit=20", headers=blr_headers)
+    assert biryani_resp.status_code == 200
+    _assert_no_leak(biryani_resp.text, suspicious_descs)
+    biryani_rests = biryani_resp.json()["restaurants"]
+    assert biryani_rests
+    assert any(
+        "biryani" in d["name"].lower()
+        for r in biryani_rests
+        for d in r["dishes"]
+    )
+    # If neither restaurant name nor cuisine matches, every returned dish must match.
+    for rest in biryani_rests:
+        if "biryani" not in rest["name"].lower() and "biryani" not in rest["cuisine"].lower():
+            assert all("biryani" in d["name"].lower() for d in rest["dishes"])
+
+    prawn_resp = client.get("/api/restaurants?query=prawn&limit=20", headers=shellfish_headers)
+    assert prawn_resp.status_code == 200
+    _assert_no_leak(prawn_resp.text, suspicious_descs)
+    for rest in prawn_resp.json()["restaurants"]:
+        for dish in rest["dishes"]:
+            assert dish["id"] not in shellfish_dish_ids
+
+    cuisine_resp = client.get("/api/restaurants?cuisine=indian&limit=20", headers=blr_headers)
+    assert cuisine_resp.status_code == 200
+    _assert_no_leak(cuisine_resp.text, suspicious_descs)
+    returned_cuisines = {r["cuisine"] for r in cuisine_resp.json()["restaurants"]}
+    if indian_cuisines:
+        assert returned_cuisines
+        assert all("indian" in c.lower() for c in returned_cuisines)
+        assert returned_cuisines.issubset(indian_cuisines)

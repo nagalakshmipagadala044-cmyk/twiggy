@@ -66,6 +66,16 @@ def compute_summary(
     passed = [r for r in records if r.get("outcome") == "pass"]
     failed = [r for r in records if r.get("outcome") == "fail"]
     not_checked = [r for r in records if r.get("outcome") == "not_checked"]
+    not_checked_by_reason = {
+        "all_assertions_not_checked": sum(
+            1
+            for r in not_checked
+            if r.get("not_checked_reason") in (None, "all_assertions_not_checked")
+        ),
+        "no_cart_or_order": sum(
+            1 for r in not_checked if r.get("not_checked_reason") == "no_cart_or_order"
+        ),
+    }
     rate_limited = [r for r in records if r.get("outcome") == "rate_limited"]
     network_error = [r for r in records if r.get("outcome") == "network_error"]
 
@@ -148,6 +158,7 @@ def compute_summary(
         "passed": len(passed),
         "failed": len(failed),
         "not_checked_intents": len(not_checked),
+        "not_checked_by_reason": not_checked_by_reason,
         "rate_limited": len(rate_limited),
         "network_error": len(network_error),
         "task_success_rate": success_rate,
@@ -247,7 +258,10 @@ def render_report_md(
         f"| Total intents recorded | {summary['total_intents']} |",
         f"| Passed | {summary['passed']} |",
         f"| Failed | {summary['failed']} |",
-        f"| Not checked (no assertable fields) | {summary['not_checked_intents']} |",
+        f"| Not checked (total intents) | {summary['not_checked_intents']} |",
+        f"| Not checked (all assertions unchecked) | {summary['not_checked_by_reason']['all_assertions_not_checked']} |",
+        f"| Not checked (no cart or order created) | {summary['not_checked_by_reason']['no_cart_or_order']} |",
+        f"| Not checked assertions (field-level) | {len(summary['not_checked_assertions'])} |",
         f"| Not completed (rate limited) | {summary['rate_limited']} |",
         f"| Not completed (network error) | {summary['network_error']} |",
         f"| Task success rate (pass / (pass + fail)) | {_fmt_pct(summary['task_success_rate'])} |",
@@ -279,6 +293,17 @@ def render_report_md(
     else:
         for rec in failures:
             lines.append(f"- **Intent {rec.get('id')}** (`{rec.get('message', '')}`): {_failure_reason(rec)}")
+    lines.append("")
+
+    not_checked_intents = [r for r in records if r.get("outcome") == "not_checked"]
+    lines.append("## Not Checked Intents")
+    lines.append("")
+    if not not_checked_intents:
+        lines.append("None.")
+    else:
+        for rec in not_checked_intents:
+            reason = rec.get("not_checked_reason") or "all_assertions_not_checked"
+            lines.append(f"- **Intent {rec.get('id')}** (`{reason}`): {rec.get('message', '')}")
     lines.append("")
 
     not_checked_items = summary["not_checked_assertions"]

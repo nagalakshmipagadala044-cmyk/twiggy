@@ -82,11 +82,12 @@ def _register_tools(mcp: FastMCP) -> None:
     @mcp.tool(
         name="search_restaurants",
         description=(
-            "Search open restaurants in the authenticated user's profile city and return "
-            "up to 3 matching safe dishes per restaurant (with estimated delivery ETA in "
-            "minutes). Diet, allergen, and availability guardrails are enforced using the "
-            "user's profile; exclude_allergens can only tighten those rules. Prices are in "
-            "integer paise (100 paise = Rs 1)."
+            "Search open restaurants in the user's profile city (query matches restaurant "
+            "name, cuisine, or dish name; cuisine is a partial match) and return up to 3 "
+            "matching safe dishes per restaurant with ETA in minutes. Diet, allergen, and "
+            "availability guardrails are enforced using the user's profile; "
+            "exclude_allergens can only tighten those rules. Prices are in integer paise "
+            "(100 paise = Rs 1)."
         ),
     )
     def search_restaurants(

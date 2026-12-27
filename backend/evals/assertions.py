@@ -141,13 +141,20 @@ def evaluate_assertions(
                         detail="; ".join(v.detail for v in matching),
                     )
                 )
+            elif not has_state:
+                results.append(
+                    AssertionResult(
+                        field=key,
+                        status="not_checked",
+                        detail=f"No cart items or orders in server state to verify absence of {allergen!r}",
+                    )
+                )
             else:
-                scope = "cart/orders" if has_state else "server state (empty cart and no orders)"
                 results.append(
                     AssertionResult(
                         field=key,
                         status="pass",
-                        detail=f"No dish containing {allergen!r} in {scope}",
+                        detail=f"No dish containing {allergen!r} in cart/orders",
                     )
                 )
 

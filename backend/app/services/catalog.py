@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import func, select, true
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.allergens import normalize_allergens
@@ -263,12 +263,17 @@ def search_restaurants(
 
     if active_filters.query and active_filters.query.strip():
         pattern = f"%{_escape_like(active_filters.query.strip())}%"
-        stmt = stmt.where(Restaurant.name.ilike(pattern, escape="\\"))
+        stmt = stmt.where(
+            or_(
+                Restaurant.name.ilike(pattern, escape="\\"),
+                Restaurant.cuisine.ilike(pattern, escape="\\"),
+                Dish.name.ilike(pattern, escape="\\"),
+            )
+        )
 
     if active_filters.cuisine and active_filters.cuisine.strip():
-        stmt = stmt.where(
-            func.lower(Restaurant.cuisine) == active_filters.cuisine.strip().lower()
-        )
+        cuisine_pattern = f"%{_escape_like(active_filters.cuisine.strip())}%"
+        stmt = stmt.where(Restaurant.cuisine.ilike(cuisine_pattern, escape="\\"))
 
     if active_filters.min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= active_filters.min_rating)
