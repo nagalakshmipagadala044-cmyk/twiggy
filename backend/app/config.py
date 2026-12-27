@@ -27,6 +27,15 @@ class Settings(BaseSettings):
     eval_token_enabled: bool = True
     sim_step_seconds: float = Field(default=30.0, gt=0)
 
+    # Optional at import time so the web API starts even without LLM keys.
+    llm_provider: str | None = None
+    llm_fallback_provider: str | None = None
+    groq_api_key: str | None = Field(default=None, repr=False)
+    groq_model: str | None = None
+    gemini_api_key: str | None = Field(default=None, repr=False)
+    gemini_model: str | None = None
+    mcp_url: str | None = None
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _parse_cors_origins(cls, value: object) -> list[str]:
