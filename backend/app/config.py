@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     groq_model: str | None = None
     gemini_api_key: str | None = Field(default=None, repr=False)
     gemini_model: str | None = None
+    llm_third_provider: str | None = None
+    openrouter_api_key: str | None = Field(default=None, repr=False)
+    openrouter_model: str | None = None
     mcp_url: str | None = None
     eval_base_url: str | None = None
 

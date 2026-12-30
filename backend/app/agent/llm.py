@@ -15,11 +15,12 @@ from app.config import Settings
 PROVIDER_BASE_URLS: dict[str, str] = {
     "groq": "https://api.groq.com/openai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "openrouter": "https://openrouter.ai/api/v1",
 }
 DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0,)
 MAX_429_RETRIES = 1
 MAX_FAST_RETRY_AFTER_SECONDS = 3.0
-DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
 DEFAULT_MAX_TOKENS = 400
 
 _DAILY_LIMIT_RE = re.compile(
@@ -93,7 +94,7 @@ def resolve_provider_config(settings: Settings, provider_name: str | None, env_v
     provider = provider_name.strip().lower()
     if provider not in PROVIDER_BASE_URLS:
         raise AgentConfigError(
-            f"Unsupported provider {provider!r} in {env_var}; expected 'groq' or 'gemini'"
+            f"Unsupported provider {provider!r} in {env_var}; expected 'groq', 'gemini' or 'openrouter'"
         )
     if provider == "groq":
         if not settings.groq_api_key or not settings.groq_api_key.strip():
@@ -105,6 +106,20 @@ def resolve_provider_config(settings: Settings, provider_name: str | None, env_v
             base_url=PROVIDER_BASE_URLS["groq"],
             api_key=settings.groq_api_key.strip(),
             model=settings.groq_model.strip(),
+        )
+
+    if provider == "openrouter":
+        key = (settings.openrouter_api_key or "").strip()
+        model = (settings.openrouter_model or "").strip()
+        if not key:
+            raise AgentConfigError("Missing required setting: OPENROUTER_API_KEY")
+        if not model:
+            raise AgentConfigError("Missing required setting: OPENROUTER_MODEL")
+        return ProviderConfig(
+            provider="openrouter",
+            base_url=PROVIDER_BASE_URLS["openrouter"],
+            api_key=key,
+            model=model,
         )
 
     if not settings.gemini_api_key or not settings.gemini_api_key.strip():
@@ -169,6 +184,11 @@ def _prepare_messages_for_provider(
             if provider == "gemini" and isinstance(extra, dict):
                 clean_tc["extra_content"] = extra
             sanitized_calls.append(clean_tc)
+        if provider == "gemini" and sanitized_calls and "extra_content" not in sanitized_calls[0]:
+            # Tool call came from another provider, so it has no Gemini signature.
+            sanitized_calls[0]["extra_content"] = {
+                "google": {"thought_signature": "skip_thought_signature_validator"}
+            }
         prepared.append({**msg, "tool_calls": sanitized_calls})
     return prepared
 
@@ -249,7 +269,9 @@ class OpenAICompatLLMClient:
         http_client: httpx.AsyncClient | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        third: ProviderConfig | None = None,
     ) -> None:
+        self.third = third
         self.primary = primary
         self.fallback = fallback
         self._external_client = http_client
@@ -266,7 +288,13 @@ class OpenAICompatLLMClient:
     ) -> OpenAICompatLLMClient:
         primary = resolve_provider_config(settings, settings.llm_provider, "LLM_PROVIDER")
         fallback = resolve_fallback_config(settings, primary)
+        third = None
+        name = (settings.llm_third_provider or "").strip().lower()
+        used = {primary.provider, fallback.provider if fallback else None}
+        if name and name not in used:
+            third = resolve_provider_config(settings, name, "LLM_THIRD_PROVIDER")
         return cls(
+            third=third,
             primary=primary,
             fallback=fallback,
             http_client=http_client,
@@ -348,31 +376,28 @@ class OpenAICompatLLMClient:
         """Send a chat completions request, retrying at most once on short 429 before fallback."""
         owns_client = self._external_client is None
         client = self._external_client or httpx.AsyncClient(timeout=self._timeout)
+        chain = [c for c in (self.primary, self.fallback, self.third) if c is not None]
         try:
-            try:
-                return await self._call_with_retries(
-                    client,
-                    self.primary,
-                    messages,
-                    tools,
-                    max_429_retries=MAX_429_RETRIES,
-                )
-            except RateLimited:
-                if self.fallback is None:
-                    raise
+            for index, cfg in enumerate(chain):
                 try:
                     return await self._call_with_retries(
                         client,
-                        self.fallback,
+                        cfg,
                         messages,
                         tools,
-                        max_429_retries=0,
+                        max_429_retries=MAX_429_RETRIES if index == 0 else 0,
                     )
                 except RateLimited:
-                    raise RateLimited(
-                        "Both primary and fallback LLM providers are rate limited",
-                        providers=(self.primary.provider, self.fallback.provider),
-                    ) from None
+                    if len(chain) == 1:
+                        raise
+                except LLMError:
+                    # Try the next provider; re-raise if this was the last one.
+                    if index == len(chain) - 1:
+                        raise
+            raise RateLimited(
+                "All configured LLM providers are rate limited",
+                providers=tuple(c.provider for c in chain),
+            )
         finally:
             if owns_client:
                 await client.aclose()
